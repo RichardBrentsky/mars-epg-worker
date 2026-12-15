@@ -1,0 +1,121 @@
+# MARS guide worker. In the GitHub repository this file must be at .github/workflows/grab.yml
+# Three jobs on three fresh machines: "wish" (has the R2 keys) reads the hub's wish list; "grab" (no keys, no GitHub token) runs the
+# outside grabbers; "upload" (has the R2 keys) starts from a fresh copy of this repository and only sends the grabbed files as data.
+name: MARS guide worker
+
+on:
+  schedule:
+    - cron: '17 3 * * *'     # iptv-org grabbers, once a day
+    - cron: '41 */6 * * *'   # Gracenote lineups, every 6 hours (a few lineups each time)
+    - cron: '*/30 * * * *'   # sports schedules, every 30 minutes
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  # versions of the outside grabbers; change them on purpose only
+  IPTV_ORG_EPG_COMMIT: 9de8001babbadc5be3e102fd82c4a49b25ca5925
+  GRACENOTE2EPG_VERSION: 2.0.0
+  MODE: ${{ (github.event_name == 'workflow_dispatch' || github.event.schedule == '17 3 * * *') && 'iptv' || (github.event.schedule == '41 */6 * * *' && 'gracenote' || 'sports') }}
+
+jobs:
+  wish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - name: Read the wish list
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: node run.mjs fetch
+      - uses: actions/upload-artifact@v4
+        with: { name: wish, path: work/, retention-days: 1, if-no-files-found: error }
+
+  grab:
+    needs: wish
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    permissions: {}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - uses: actions/download-artifact@v4
+        with: { name: wish, path: work/ }
+      - name: Get the iptv-org grabbers
+        if: env.MODE == 'iptv'
+        run: |
+          git clone https://github.com/iptv-org/epg.git epg
+          cd epg && git checkout --quiet "$IPTV_ORG_EPG_COMMIT" && npm install --no-audit --no-fund
+      - name: Grab (iptv-org)
+        if: env.MODE == 'iptv'
+        env: { EPG_DIR: epg, MAX_MINUTES: '300' }
+        run: node run.mjs iptv
+      - uses: actions/setup-python@v5
+        if: env.MODE == 'gracenote'
+        with: { python-version: '3.12' }
+      - name: Get gracenote2epg
+        if: env.MODE == 'gracenote'
+        run: pip install "gracenote2epg==$GRACENOTE2EPG_VERSION"
+      - name: Keep its cache between runs (fewer requests)
+        if: env.MODE == 'gracenote'
+        uses: actions/cache@v4
+        with:
+          path: work/gn/cache
+          key: gn-${{ github.run_id }}
+          restore-keys: gn-
+      - name: Grab (Gracenote)
+        if: env.MODE == 'gracenote'
+        run: node run.mjs gracenote
+      - name: Read the sports schedules
+        if: env.MODE == 'sports' || env.MODE == 'iptv'
+        run: node run.mjs sports
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: grabbed, path: work/out/, retention-days: 1, if-no-files-found: ignore }
+
+  upload:
+    needs: [wish, grab]
+    if: always() && needs.wish.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - uses: actions/download-artifact@v4
+        with: { name: wish, path: work/ }
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with: { name: grabbed, path: work/out/ }
+      - name: Upload
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: node run.mjs upload
+
+  # GitHub turns off timed runs in a repository with no changes for 60 days: once a week a one-line file is updated.
+  still-running:
+    if: github.event.schedule == '17 3 * * *'
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          if [ "$(date -u +%u)" = "1" ]; then
+            date -u +%F > last-run.txt
+            git config user.name "mars-worker"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add last-run.txt
+            git commit -m "worker still running" && git push || true
+          fi
