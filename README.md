@@ -3,10 +3,17 @@
 Grabs TV guide data for channels the MARS guide hub has no guide for, and leaves the files in the R2 bucket `mars-epg-incoming`.
 The hub reads them, checks them and publishes them as "MARS grabbed" guides.
 
-- **iptv-org grabbers** (https://github.com/iptv-org/epg): once a day, only for the channels on the hub's wish list.
-- **gracenote2epg** (https://github.com/th0ma7/gracenote2epg): US and Canada local stations, a few lineups every 6 hours.
+- **iptv-org grabbers** (https://github.com/iptv-org/epg): once a day, every channel on the hub's wish list (no limit), each website in
+  parts of about 800 channels. Every part is a job of its own; up to 20 run side by side, each on its own GitHub machine.
+  Each job asks one request at a time at a polite pace; channels refused with "too many requests" are asked again 10 minutes later,
+  slower (twice at most).
+- **gracenote2epg** (https://github.com/th0ma7/gracenote2epg): US and Canada local stations, every city every day, each city a job of its
+  own, show details off (the website refuses those first).
 - **Sports schedules** (ESPN's public scoreboards, which refuse the hub's server): every 30 minutes, for the editors' Live sports,
   My teams and Event pack categories.
+
+Every job leaves a short report (`out/report-<job>.json`: channels asked, with listings, requests refused). The hub shows the totals per
+website in its status, so a shortfall is seen at once.
 
 ## Files
 
@@ -18,13 +25,18 @@ The hub reads them, checks them and publishes them as "MARS grabbed" guides.
 
 ## Secrets (repository Settings → Secrets and variables → Actions)
 
-`R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`: an R2 token that can read and write **only** the bucket `mars-epg-incoming`.
-The grabbers run in a job of their own, on a separate machine that never gets these. The versions of the two outside grabbers are fixed
-at the top of `grab.yml` (`IPTV_ORG_EPG_COMMIT`, `GRACENOTE2EPG_VERSION`); change them on purpose only.
+- `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`: an R2 token that can read and write **only** the bucket
+  `mars-epg-incoming`. The grabbers run in jobs of their own, on separate machines that never get these.
+- `ARTIFACT_KEY`: any long random text (40 characters or more). Everything the jobs pass to each other is scrambled with it
+  (AES-256-GCM): GitHub lets any signed-in user download a public repository's run files for a day, and with this they cannot read them.
+  Without it the worker stops rather than send anything unscrambled.
+
+The versions of the two outside grabbers are fixed at the top of `grab.yml` (`IPTV_ORG_EPG_COMMIT`, `GRACENOTE2EPG_VERSION`); change
+them on purpose only.
 
 ## Notes
 
-- Keep the repository public: GitHub Actions minutes are free and unlimited for public repositories (a private one gets 2,000 minutes a month,
-  too few for the daily grab). The secrets stay hidden either way.
+- Keep the repository public: GitHub Actions minutes are free and unlimited for public repositories (a private one gets 2,000 minutes a
+  month; the daily grab needs about 1,800 a day). The secrets stay hidden either way.
 - Once a week the worker updates `last-run.txt`, so GitHub does not turn off the timetable after 60 quiet days.
 - To run it now: Actions → MARS guide worker → Run workflow.
