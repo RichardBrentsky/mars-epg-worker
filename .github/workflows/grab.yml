@@ -1,12 +1,12 @@
 # MARS guide worker. In the GitHub repository this file must be at .github/workflows/grab.yml
-# Three jobs on three fresh machines: "wish" (has the R2 keys) reads the hub's wish list; "grab" (no keys, no GitHub token) runs the
-# outside grabbers; "upload" (has the R2 keys) starts from a fresh copy of this repository and only sends the grabbed files as data.
+# "wish" (has the R2 keys) reads the hub's wish list and makes the plan; "grab" runs one job per website part / Gracenote city / sports,
+# up to 20 side by side, each on a fresh machine (no R2 keys, no GitHub token); "upload" (has the R2 keys) starts from a fresh copy of
+# this repository and only sends the grabbed files as data. Everything passed between the jobs is scrambled with ARTIFACT_KEY.
 name: MARS guide worker
 
 on:
   schedule:
-    - cron: '17 3 * * *'     # iptv-org grabbers, once a day
-    - cron: '41 */6 * * *'   # Gracenote lineups, every 6 hours (a few lineups each time)
+    - cron: '17 3 * * *'     # the daily grab: every website part and every Gracenote city
     - cron: '*/30 * * * *'   # sports schedules, every 30 minutes
   workflow_dispatch:
 
@@ -16,76 +16,79 @@ env:
   # versions of the outside grabbers; change them on purpose only
   IPTV_ORG_EPG_COMMIT: 9de8001babbadc5be3e102fd82c4a49b25ca5925
   GRACENOTE2EPG_VERSION: 2.0.0
-  MODE: ${{ (github.event_name == 'workflow_dispatch' || github.event.schedule == '17 3 * * *') && 'iptv' || (github.event.schedule == '41 */6 * * *' && 'gracenote' || 'sports') }}
+  MODE: ${{ (github.event_name == 'workflow_dispatch' || github.event.schedule == '17 3 * * *') && 'daily' || 'sports' }}
 
 jobs:
   wish:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions: { contents: read }
+    outputs:
+      plan: ${{ steps.plan.outputs.plan }}
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
       - uses: actions/setup-node@v4
         with: { node-version: '22' }
       - name: Read the wish list
+        id: plan
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
         run: node run.mjs fetch
       - uses: actions/upload-artifact@v4
-        with: { name: wish, path: work/, retention-days: 1, if-no-files-found: error }
+        with: { name: wish, path: sealed/wish.enc, retention-days: 1, if-no-files-found: error }
 
   grab:
     needs: wish
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
-    timeout-minutes: 340
+    timeout-minutes: 350
     permissions: {}
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        include: ${{ fromJSON(needs.wish.outputs.plan) }}
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
       - uses: actions/setup-node@v4
         with: { node-version: '22' }
       - uses: actions/download-artifact@v4
-        with: { name: wish, path: work/ }
+        with: { name: wish, path: sealed/ }
       - name: Get the iptv-org grabbers
-        if: env.MODE == 'iptv'
+        if: matrix.kind == 'iptv'
         run: |
-          git clone https://github.com/iptv-org/epg.git epg
-          cd epg && git checkout --quiet "$IPTV_ORG_EPG_COMMIT" && npm install --no-audit --no-fund
-      - name: Grab (iptv-org)
-        if: env.MODE == 'iptv'
-        env: { EPG_DIR: epg, MAX_MINUTES: '300' }
-        run: node run.mjs iptv
+          git clone --quiet https://github.com/iptv-org/epg.git epg
+          cd epg && git checkout --quiet "$IPTV_ORG_EPG_COMMIT" && npm install --no-audit --no-fund --loglevel=error
       - uses: actions/setup-python@v5
-        if: env.MODE == 'gracenote'
+        if: matrix.kind == 'gracenote'
         with: { python-version: '3.12' }
       - name: Get gracenote2epg
-        if: env.MODE == 'gracenote'
-        run: pip install "gracenote2epg==$GRACENOTE2EPG_VERSION"
+        if: matrix.kind == 'gracenote'
+        run: pip install --quiet "gracenote2epg==$GRACENOTE2EPG_VERSION"
       - name: Keep its cache between runs (fewer requests)
-        if: env.MODE == 'gracenote'
+        if: matrix.kind == 'gracenote'
         uses: actions/cache@v4
         with:
           path: work/gn/cache
-          key: gn-${{ github.run_id }}
-          restore-keys: gn-
-      - name: Grab (Gracenote)
-        if: env.MODE == 'gracenote'
-        run: node run.mjs gracenote
-      - name: Read the sports schedules
-        if: env.MODE == 'sports' || env.MODE == 'iptv'
-        run: node run.mjs sports
+          key: ${{ matrix.name }}-${{ github.run_id }}
+          restore-keys: ${{ matrix.name }}-
+      - name: Grab
+        env: { EPG_DIR: epg, MAX_MINUTES: '330', ARTIFACT_KEY: '${{ secrets.ARTIFACT_KEY }}' }
+        run: node run.mjs grab "${{ matrix.name }}"
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: grabbed, path: work/out/, retention-days: 1, if-no-files-found: ignore }
+        with: { name: 'grabbed-${{ matrix.name }}', path: sealed/grabbed.enc, retention-days: 1, if-no-files-found: ignore }
 
   upload:
     needs: [wish, grab]
     if: always() && needs.wish.result == 'success'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions: { contents: read }
     steps:
       - uses: actions/checkout@v4
@@ -93,15 +96,16 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: '22' }
       - uses: actions/download-artifact@v4
-        with: { name: wish, path: work/ }
+        with: { name: wish, path: sealed/ }
       - uses: actions/download-artifact@v4
         continue-on-error: true
-        with: { name: grabbed, path: work/out/ }
+        with: { pattern: 'grabbed-*', path: sealed/ }
       - name: Upload
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
         run: node run.mjs upload
 
   # GitHub turns off timed runs in a repository with no changes for 60 days: once a week a one-line file is updated.
