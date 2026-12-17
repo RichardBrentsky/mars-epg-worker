@@ -1,22 +1,31 @@
 # MARS guide worker. In the GitHub repository this file must be at .github/workflows/grab.yml
 # "wish" (has the R2 keys) reads the hub's wish list and makes the plan; "grab" runs one job per website part / Gracenote city / sports,
-# up to 20 side by side, each on a fresh machine (no R2 keys, no GitHub token); "upload" (has the R2 keys) starts from a fresh copy of
+# up to 16 side by side, each on a fresh machine (no R2 keys, no GitHub token); "upload" (has the R2 keys) starts from a fresh copy of
 # this repository and only sends the grabbed files as data. Everything passed between the jobs is scrambled with ARTIFACT_KEY.
 name: MARS guide worker
 
+# GitHub skips most timed runs of a small repository, so the MARS guide hub starts every run itself (the full grab once a day, the
+# sports schedules every 30 minutes). "Run workflow" on the Actions page starts one by hand.
 on:
-  schedule:
-    - cron: '17 3 * * *'     # the daily grab: every website part and every Gracenote city
-    - cron: '*/30 * * * *'   # sports schedules, every 30 minutes
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'daily = every website part and city; sports = only the sports schedules'
+        type: choice
+        options: [daily, sports]
+        default: daily
 
 permissions: {}
+
+# never two runs of the same kind at once (a waiting one is replaced by the newest)
+concurrency:
+  group: grab-${{ inputs.mode || 'daily' }}
 
 env:
   # versions of the outside grabbers; change them on purpose only
   IPTV_ORG_EPG_COMMIT: 9de8001babbadc5be3e102fd82c4a49b25ca5925
   GRACENOTE2EPG_VERSION: 2.0.0
-  MODE: ${{ (github.event_name == 'workflow_dispatch' || github.event.schedule == '17 3 * * *') && 'daily' || 'sports' }}
+  MODE: ${{ inputs.mode == 'sports' && 'sports' || 'daily' }}
 
 jobs:
   wish:
@@ -49,7 +58,7 @@ jobs:
     permissions: {}
     strategy:
       fail-fast: false
-      max-parallel: 20
+      max-parallel: 16   # a free account runs 20 jobs at once: 4 stay free, so sports runs never wait for the daily grab
       matrix:
         include: ${{ fromJSON(needs.wish.outputs.plan) }}
     steps:
@@ -107,19 +116,3 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
         run: node run.mjs upload
-
-  # GitHub turns off timed runs in a repository with no changes for 60 days: once a week a one-line file is updated.
-  still-running:
-    if: github.event.schedule == '17 3 * * *'
-    runs-on: ubuntu-latest
-    permissions: { contents: write }
-    steps:
-      - uses: actions/checkout@v4
-      - run: |
-          if [ "$(date -u +%u)" = "1" ]; then
-            date -u +%F > last-run.txt
-            git config user.name "mars-worker"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add last-run.txt
-            git commit -m "worker still running" && git push || true
-          fi
