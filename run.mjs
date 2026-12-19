@@ -143,8 +143,86 @@ async function fetchWishList() {
   log(`wish list from ${list.updated || '-'}: ${plan.length} jobs (${plan.filter((p) => p.kind === 'iptv').length} website parts, ${plan.filter((p) => p.kind === 'gracenote').length} Gracenote cities)`);
 }
 
+// ---------- Xumo (own grabber) ----------
+// The iptv-org Xumo grabber finds a channel by its place in Xumo's list ("offset#channelId"); Xumo reorders that list, so most channels
+// came back empty. This reads Xumo's whole guide page by page instead (a few dozen requests for every channel and day) and keeps the
+// wanted channels by their Xumo id, wherever they are in the list now.
+const XUMO = 'https://valencia-app-mds.xumo.com/v2';
+const xmlEsc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const xmltvTime = (ms) => new Date(ms).toISOString().replace(/[-:T]/g, '').slice(0, 14) + ' +0000';
+async function getJson(url, totals) {
+  for (let i = 0; i < 3; i++) {
+    totals.requests++;
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(30000), headers: { accept: 'application/json' } });
+      if (res.status === 429) { totals.refused++; await sleep(30000 * (i + 1)); continue; }
+      if (!res.ok) { totals.otherErrors++; return null; }
+      return await res.json();
+    } catch { totals.otherErrors++; await sleep(5000); }
+  }
+  return null;
+}
+export async function grabXumo(list, part, { base = XUMO, delayMs = 700, days: daysWanted } = {}) {
+  const wanted = (fs.readFileSync(local(part.channels), 'utf8').match(/<channel\b[^>]*>[\s\S]*?<\/channel>/g) || []);
+  const byXumoId = new Map();
+  for (const line of wanted) {
+    const siteId = (line.match(/\bsite_id="([^"]*)"/) || [])[1] || '';
+    const xid = (line.match(/\bxmltv_id="([^"]*)"/) || [])[1];
+    const name = (line.match(/>([\s\S]*?)<\/channel>/) || [])[1] || xid;
+    const xumoId = siteId.includes('#') ? siteId.split('#')[1] : siteId;
+    if (xumoId && xid) byXumoId.set(String(xumoId), { xid, name, progs: new Map() });
+  }
+  const days = Number(daysWanted) || Number(list.iptv?.days) || 2;
+  const totals = { asked: wanted.length, requests: 0, empty: 0, refused: 0, otherErrors: 0, passes: 1 };
+  const today = new Date(); today.setUTCHours(0, 0, 0, 0);
+  for (let d = 0; d < days && minutesLeft() > 10; d++) {
+    const day = new Date(today.getTime() + d * 86400000).toISOString().slice(0, 10).replace(/-/g, '');
+    for (let offset = 0; offset <= 2000; offset += 50) {
+      let any = false;
+      for (let page = 0; page < 4; page++) {
+        const data = await getJson(`${base}/epg/10006/${day}/${page}.json?f=asset.title&f=asset.descriptions&limit=50&offset=${offset}`, totals);
+        await sleep(delayMs);
+        const chans = Array.isArray(data?.channels) ? data.channels : [];
+        if (page === 0 && !chans.length) break;
+        any = true;
+        for (const c of chans) {
+          const w = byXumoId.get(String(c.channelId));
+          if (!w || !Array.isArray(c.schedule)) continue;
+          for (const it of c.schedule) {
+            const a = data.assets?.[it.assetId];
+            const s = Date.parse(it.start); const e = Date.parse(it.end);
+            if (!a?.title || !(e > s)) continue;
+            w.progs.set(s, { s, e, title: a.title, sub: a.episodeTitle || '', desc: a.descriptions?.medium || a.descriptions?.small || a.descriptions?.tiny || '' });
+          }
+        }
+      }
+      if (!any) break; // past the end of Xumo's list
+    }
+  }
+  const chans = [...byXumoId.values()];
+  totals.empty = chans.filter((c) => !c.progs.size).length;
+  const out = [`<?xml version="1.0" encoding="UTF-8"?>\n<tv generator-info-name="MARS worker xumo">`];
+  for (const c of chans) if (c.progs.size) out.push(`<channel id="${xmlEsc(c.xid)}"><display-name>${c.name}</display-name></channel>`);
+  for (const c of chans) {
+    for (const p of [...c.progs.values()].sort((a, b) => a.s - b.s)) {
+      out.push(`<programme start="${xmltvTime(p.s)}" stop="${xmltvTime(p.e)}" channel="${xmlEsc(c.xid)}"><title>${xmlEsc(p.title)}</title>`
+        + (p.sub ? `<sub-title>${xmlEsc(p.sub)}</sub-title>` : '') + (p.desc ? `<desc>${xmlEsc(p.desc)}</desc>` : '') + '</programme>');
+    }
+  }
+  out.push('</tv>\n');
+  const merged = path.join(WORK, `${part.name}.xml`);
+  fs.writeFileSync(merged, out.join('\n'));
+  keep(merged, part.out);
+  report(part.name, { list: list.updated, site: part.site, ...totals, withProgrammes: chans.length - totals.empty, delayMs, grabber: 'mars-xumo' });
+  return { channels: chans.length, withProgrammes: chans.length - totals.empty, requests: totals.requests };
+}
+
+// Websites whose iptv-org grabber is replaced by one of ours.
+const OWN_GRABBERS = { 'xumo.tv': grabXumo };
+
 /** One part of one website. A polite pace; channels refused with "too many requests" are asked again later, slower. */
 async function grabIptv(list, part) {
+  if (OWN_GRABBERS[part.site]) return OWN_GRABBERS[part.site](list, part);
   const pace = { maxConnections: 1, delayMs: 1500, timeoutMs: 30000, retries: 2, retryWaitMinutes: 10, ...(list.iptv?.pace || {}), ...(list.iptv?.paceBySite?.[part.site] || {}) };
   const epgDir = path.resolve(env.EPG_DIR || 'epg');
   const channelsFile = local(part.channels);

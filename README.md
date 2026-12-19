@@ -7,6 +7,9 @@ The hub reads them, checks them and publishes them as "MARS grabbed" guides.
   parts of about 800 channels. Every part is a job of its own; up to 20 run side by side, each on its own GitHub machine.
   Each job asks one request at a time at a polite pace; channels refused with "too many requests" are asked again 10 minutes later,
   slower (twice at most).
+- **Xumo (own grabber, in run.mjs):** the iptv-org Xumo grabber finds channels by their place in Xumo's list, which Xumo keeps changing.
+  `grabXumo` reads Xumo's whole guide page by page instead (about 40 requests per day of guide for all channels) and keeps the wanted
+  channels by their Xumo id.
 - **gracenote2epg** (https://github.com/th0ma7/gracenote2epg): US and Canada local stations, every city every day, each city a job of its
   own, show details off (the website refuses those first).
 - **Sports schedules** (ESPN's public scoreboards, which refuse the hub's server): every 30 minutes, for the editors' Live sports,
@@ -38,5 +41,6 @@ them on purpose only.
 
 - Keep the repository public: GitHub Actions minutes are free and unlimited for public repositories (a private one gets 2,000 minutes a
   month; the daily grab needs about 1,800 a day). The secrets stay hidden either way.
-- Once a week the worker updates `last-run.txt`, so GitHub does not turn off the timetable after 60 quiet days.
-- To run it now: Actions → MARS guide worker → Run workflow.
+- GitHub skips most timed runs of a small repository, so the MARS guide hub starts every run itself (the full grab once a day, the
+  sports schedules every 30 minutes) with a token that can only start runs of this repository. There is no timetable in `grab.yml`.
+- To run it now: Actions → MARS guide worker → Run workflow (choose daily or sports).
