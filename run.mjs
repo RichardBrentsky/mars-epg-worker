@@ -31,9 +31,23 @@ const NAME = /^[a-z0-9._-]{1,80}$/i;
 const started = Date.now();
 const minutesLeft = () => Number(env.MAX_MINUTES || 330) - (Date.now() - started) / 60000;
 
+// (2026-12-30) R2 sometimes refuses one request (run #599 stopped on it): a refused or broken request is tried again after 5, 15 and
+// 30 seconds. A wrong key (HTTP 400/401/403/404) is not tried again: it would only fail the same way.
+const RETRY_WAITS = (env.R2_RETRY_WAITS || '5,15,30').split(',').map(Number).filter((n) => n >= 0);
+export async function retried(what, fn, waits = RETRY_WAITS, sleep = (s) => new Promise((r) => setTimeout(r, s * 1000))) {
+  for (let i = 0; ; i++) {
+    try { return await fn(); } catch (err) {
+      const status = Number((/HTTP (\d{3})/.exec(err.message) || [])[1]);
+      if (i >= waits.length || [400, 401, 403, 404].includes(status)) throw err;
+      log(`${what}: ${err.message.slice(0, 200)}; trying again in ${waits[i]} s`);
+      await sleep(waits[i]);
+    }
+  }
+}
 function bucket() {
   for (const k of ['R2_ACCOUNT_ID', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY']) if (!env[k]) throw new Error(`The secret ${k} is not set in this repository`);
-  return new R2Client({ accountId: env.R2_ACCOUNT_ID, accessKeyId: env.R2_ACCESS_KEY_ID, secretAccessKey: env.R2_SECRET_ACCESS_KEY, bucket: env.R2_BUCKET || 'mars-epg-incoming' });
+  const c = new R2Client({ accountId: env.R2_ACCOUNT_ID, accessKeyId: env.R2_ACCESS_KEY_ID, secretAccessKey: env.R2_SECRET_ACCESS_KEY, bucket: env.R2_BUCKET || 'mars-epg-incoming' });
+  return { get: (key) => retried(`R2 GET ${key}`, () => c.get(key)), put: (key, body, o) => retried(`R2 PUT ${key}`, () => c.put(key, body, o)) };
 }
 
 // ---------- scrambling between the jobs ----------
@@ -389,16 +403,18 @@ async function upload() {
   const allowed = new Set([...(list.iptv?.parts || []).map((p) => p.out), ...(list.gracenote?.lineups || []).map((l) => l.out), list.sports?.out,
     ...names.map((n) => `out/report-${n}.json`)].filter((k) => SAFE.test(k || '')));
   const r2 = bucket();
-  let n = 0;
+  let n = 0; const failed = [];
   // the reports first: the hub reads a part's report to know which wish list it was grabbed from
   for (const k of [...allowed].sort((a, b) => Number(b.includes('/report-')) - Number(a.includes('/report-')))) {
     const f = outFile(k);
     if (!fs.existsSync(f) || !fs.statSync(f).isFile()) continue;
     if (fs.statSync(f).size > 40e6) { log(`${k} is over 40 MB: not sent`); continue; }
-    await r2.put(k, fs.readFileSync(f), { contentType: k.endsWith('.json') ? 'application/json' : 'application/gzip', cacheControl: 'no-cache' });
-    n++;
+    // (2026-12-30) one file that still fails no longer stops the others; the run is marked failed at the end
+    try { await r2.put(k, fs.readFileSync(f), { contentType: k.endsWith('.json') ? 'application/json' : 'application/gzip', cacheControl: 'no-cache' }); n++; }
+    catch (err) { failed.push(k); log(`${k} not sent: ${err.message.slice(0, 200)}`); }
   }
   log(`${n} files uploaded`);
+  if (failed.length) throw new Error(`${failed.length} files could not be sent: ${failed.slice(0, 5).join(', ')}`);
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
