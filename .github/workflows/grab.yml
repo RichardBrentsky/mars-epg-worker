@@ -3,6 +3,7 @@
 # up to 16 side by side, each on a fresh machine (no R2 keys, no GitHub token); "upload" (has the R2 keys) starts from a fresh copy of
 # this repository and only sends the grabbed files as data. Everything passed between the jobs is scrambled with ARTIFACT_KEY.
 name: MARS guide worker
+# (2026-12-30) actions moved to their first versions that run on Node 24 (GitHub retires Node 20)
 
 # GitHub skips most timed runs of a small repository, so the MARS guide hub starts every run itself (the full grab once a day, the
 # sports schedules every 30 minutes). "Run workflow" on the Actions page starts one by hand.
@@ -35,9 +36,9 @@ jobs:
     outputs:
       plan: ${{ steps.plan.outputs.plan }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with: { persist-credentials: false }
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with: { node-version: '22' }
       - name: Read the wish list
         id: plan
@@ -47,7 +48,7 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
         run: node run.mjs fetch
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with: { name: wish, path: sealed/wish.enc, retention-days: 1, if-no-files-found: error }
 
   grab:
@@ -62,18 +63,18 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.wish.outputs.plan) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with: { persist-credentials: false }
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with: { node-version: '22' }
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with: { name: wish, path: sealed/ }
       - name: Get the iptv-org grabbers
         if: matrix.kind == 'iptv'
         run: |
           git clone --quiet https://github.com/iptv-org/epg.git epg
           cd epg && git checkout --quiet "$IPTV_ORG_EPG_COMMIT" && npm install --no-audit --no-fund --loglevel=error
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         if: matrix.kind == 'gracenote'
         with: { python-version: '3.12' }
       - name: Get gracenote2epg
@@ -81,7 +82,7 @@ jobs:
         run: pip install --quiet "gracenote2epg==$GRACENOTE2EPG_VERSION"
       - name: Keep its cache between runs (fewer requests)
         if: matrix.kind == 'gracenote'
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: work/gn/cache
           key: ${{ matrix.name }}-${{ github.run_id }}
@@ -89,7 +90,7 @@ jobs:
       - name: Grab
         env: { EPG_DIR: epg, MAX_MINUTES: '330', ARTIFACT_KEY: '${{ secrets.ARTIFACT_KEY }}' }
         run: node run.mjs grab "${{ matrix.name }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with: { name: 'grabbed-${{ matrix.name }}', path: sealed/grabbed.enc, retention-days: 1, if-no-files-found: ignore }
 
@@ -100,13 +101,13 @@ jobs:
     timeout-minutes: 20
     permissions: { contents: read }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with: { persist-credentials: false }
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with: { node-version: '22' }
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with: { name: wish, path: sealed/ }
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         continue-on-error: true
         with: { pattern: 'grabbed-*', path: sealed/ }
       - name: Upload
